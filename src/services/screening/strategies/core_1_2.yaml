@@ -1,0 +1,36 @@
+# Core 1.2 体系化全市场选股策略（DSA Screening Catalog Entry）
+name: core_1_2
+display_name: Core 1.2 体系化选股
+description: 严格遵循《Core 1.2 交易规则》（CR-00~CR-10）：唯一主模型 A/B/C/D + 统一 2+5 硬闸门 + 结构止损与计费后 R:R≥1.5 + 0.25%/0.75%/1% 风控。
+version: "1.2"
+category: trend
+tags: [core12, trend, pullback, breakout, risk_control]
+analysis_skills: [core_1_2]
+style:
+  risk_profile: balanced
+  holding_period: swing
+  execution_style: pullback
+  market_regime: [trend, sideways, defensive]
+  capital_profile: high_liquidity
+  ui_badge: Core1.2
+
+screening:
+  enabled: true
+  market_scope: [cn]
+  hard_filters:
+    exclude_st: true
+    amount_min: 100000000
+  tech_weight: 0.65
+  factor_weights:
+    momentum: 0.25
+    activity: 0.20
+    liquidity: 0.25
+    stability: 0.30
+  ranking_hints: |
+    严格执行 Core 1.2 全市场筛选引擎（src/services/screening/core12_engine.py）：
+    1. 已完成日线 & 周线口径，至少 260 交易日预热
+    2. 唯一主模型 A（突破）/ B（回踩）/ C（底部）/ D（区间）
+    3. 统一 2+5 硬闸门：两项必要条件 + 结构确认 + ≥2/5 细节 + 计费后保守 R:R ≥ 1.5
+    4. Q/C 项（趋势模板/VCP/酒田标签/心理）绝不计入 2+5 分数
+    5. 大盘周线下降或未完成盘前心理自评时，所有候选一律标注为研究候选/观望
+  max_output: 15

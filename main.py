@@ -582,6 +582,48 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help='运行 ETF 轮动：输出最新调仓信号与规则回测报告（不调用 LLM，配置见 ETF_ROTATION_*）'
     )
 
+    # === Core 1.2 Full-Market Screening ===
+    parser.add_argument(
+        '--core12-screen',
+        action='store_true',
+        help='运行 Core 1.2 全市场 A 股筛选，生成 DSA 决策仪表盘报告并写入历史库（不调用 LLM）'
+    )
+    parser.add_argument(
+        '--core12-min-amount',
+        type=float,
+        default=1.0,
+        help='Core 1.2 流动性门槛：当日成交额下限（亿元，默认 1.0）'
+    )
+    parser.add_argument(
+        '--core12-workers',
+        type=int,
+        default=16,
+        help='Core 1.2 历史 K 线并发抓取线程数（默认 16）'
+    )
+    parser.add_argument(
+        '--core12-top-n',
+        type=int,
+        default=15,
+        help='Core 1.2 决策仪表盘展开详情的标的上限（默认 15）'
+    )
+    parser.add_argument(
+        '--core12-end-date',
+        type=str,
+        default=None,
+        help='Core 1.2 截止日期 YYYY-MM-DD（默认自动排除盘中未完成 K 线，取最近已完成交易日）'
+    )
+    parser.add_argument(
+        '--core12-output',
+        type=str,
+        default='reports',
+        help='Core 1.2 决策仪表盘报告输出目录（默认 reports）'
+    )
+    parser.add_argument(
+        '--core12-no-db',
+        action='store_true',
+        help='Core 1.2 筛选结果仅写报告文件，不写入 DSA SQLite 历史库'
+    )
+
     return parser.parse_args(argv)
 
 
@@ -2635,6 +2677,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.info(
                 "ETF rotation completed: as_of=%s target=%s failed=%s",
                 f"{report.as_of:%Y-%m-%d}", report.target_weights, list(report.failed_codes),
+            )
+            return 0
+
+        # 模式0.6: Core 1.2 全市场 A 股选股（规则化，不调用 LLM，输出 DSA 决策仪表盘）
+        if getattr(args, 'core12_screen', False):
+            logger.info("Mode: Core 1.2 full-market screening (DSA Decision Dashboard)")
+            from src.services.screening.core12_dashboard import run_core12_dsa_pipeline
+
+            summary = run_core12_dsa_pipeline(
+                min_amount_yi=float(getattr(args, 'core12_min_amount', 1.0)),
+                max_workers=int(getattr(args, 'core12_workers', 16)),
+                top_n=int(getattr(args, 'core12_top_n', 15)),
+                end_date=getattr(args, 'core12_end_date', None),
+                output_dir=str(getattr(args, 'core12_output', 'reports')),
+                save_to_db=not bool(getattr(args, 'core12_no_db', False)),
+                send_notification=not bool(getattr(args, 'no_notify', False)),
+            )
+            print(
+                f"Core 1.2 (DSA 决策仪表盘) 筛选完成: trade_date={summary['trade_date']} "
+                f"passed={summary['passed_count']} watch={summary['watch_count']} "
+                f"db_saved={summary['db_saved']}\n"
+                f"  Markdown: {summary['md_path']}\n"
+                f"  HTML:     {summary['html_path']}\n"
+                f"  JSON:     {summary['json_path']}"
             )
             return 0
 
