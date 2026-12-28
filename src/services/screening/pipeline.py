@@ -184,6 +184,20 @@ def _screen_with_config(
         available = ", ".join(strategies.keys()) or "(none)"
         raise ValueError(f"Strategy '{strategy}' not found. Available: {available}")
 
+    # Dedicated deterministic rule engine for Core 1.2 strategy (CR-00..CR-10)
+    if strategy == "core_1_2":
+        if market != "cn":
+            raise ValueError("Core 1.2 全市场选股引擎当前仅支持 A 股市场 (market='cn').")
+        from src.services.screening.core12_dashboard import run_core12_as_screen_result
+
+        strat_cfg = strategies[strategy]
+        effective_max = int(max_output or getattr(strat_cfg.screening, "max_output", 15) or 15)
+        return run_core12_as_screen_result(
+            run_id=run_id,
+            max_output=effective_max,
+            progress_callback=progress_callback,
+        )
+
     snapshot_options = dict(
         fallback_snapshot_path=config.fallback_snapshot_path,
         fallback_max_age_hours=config.snapshot_fallback_max_age_hours,
