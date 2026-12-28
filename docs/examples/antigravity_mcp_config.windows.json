@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "dsa-local": {
+      "command": "C:\\dsa\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "src.mcp_server"
+      ],
+      "env": {
+        "PYTHONPATH": "C:\\dsa",
+        "PYTHONUTF8": "1",
+        "SCREENING_ENABLED": "true",
+        "DATABASE_PATH": "C:\\dsa\\data\\stock_analysis.db"
+      }
+    }
+  }
+}

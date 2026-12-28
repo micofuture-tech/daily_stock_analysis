@@ -224,3 +224,77 @@ def test_core12_native_screen_result_adapter(monkeypatch):
     assert p.risk_level == "high"
     assert p.dsa_context["quote"]["quality"] == "observed"
     assert "Core 1.2" in p.ranking_reason
+
+
+def test_antigravity_intel_writeback_enrichment(tmp_path):
+    import json
+    from scripts.writeback_core12_intel import writeback_intel_to_dsa
+
+    df = _make_breakout_df(n=280, breakout_close=20.38)
+    cand = evaluate_stock_core12(
+        code="002032",
+        symbol="sz002032",
+        name="苏泊尔测试",
+        df=df,
+        bench_df=None,
+        rs_rank=92.0,
+        amount_cny=2.5e8,
+        turnover_pct=1.2,
+        data_source="unit_test",
+    )
+    assert cand is not None
+    breadth, indices = _sample_breadth_and_indices(weekly_down=True)
+
+    screen_file = tmp_path / "core12_dsa_dashboard_2026-12-25.json"
+    screen_file.write_text(
+        json.dumps(
+            {
+                "trade_date": "2026-12-25",
+                "breadth": breadth.to_dict(),
+                "indices": [i.to_dict() for i in indices],
+                "passed_candidates": [cand.to_dict()],
+                "watch_candidates": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    intel_file = tmp_path / "intel.json"
+    intel_file.write_text(
+        json.dumps(
+            [
+                {
+                    "code": "002032",
+                    "sentiment_summary": "市场舆情偏稳健，高股息受防守资金关注。",
+                    "earnings_outlook": "前三季度业绩稳步增长，暂无业绩暴雷。",
+                    "latest_news": "2026-12-20 披露回购进展公告。",
+                    "positive_catalysts": ["高股息防御属性", "回购推进"],
+                    "risk_alerts": ["消费增速偏温和"],
+                    "news_result_count": 3,
+                    "psychology_assessed": False,
+                    "analyst_note": "消息面无一票否决风险，维持观望跟踪。",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    results, db_saved, md_path = writeback_intel_to_dsa(
+        screen_file, intel_file, save_to_db=False, render_markdown=True, output_dir=tmp_path
+    )
+    assert db_saved == 0
+    assert len(results) == 1
+    r = results[0]
+    assert r.model_used == "antigravity/core12-copilot"
+    assert r.search_performed is True
+    assert r.news_evidence_present is True
+    assert r.news_result_count == 3
+    assert r.operation_advice == "观望"
+    assert r.sentiment_score <= 59
+    assert "高股息受防守资金关注" in r.dashboard["intelligence"]["sentiment_summary"]
+    assert any("Antigravity 已联网核查" in x for x in r.dashboard["battle_plan"]["action_checklist"])
+    assert md_path is not None and md_path.exists()
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "2026-12-20 披露回购进展公告" in md_text
+    assert "🟢买入:0 🟡观望:1" in md_text
