@@ -1121,3 +1121,212 @@ def run_core12_dsa_pipeline(
         "analysis_results": analysis_results,
         "raw_result": result,
     }
+
+
+def run_core12_as_screen_result(
+    *,
+    run_id: str,
+    max_output: int = 15,
+    min_amount_yi: float = 1.0,
+    max_workers: int = 16,
+    cache_dir: str | Path = "data/core12_cache",
+    end_date: Optional[str] = None,
+    progress_callback: Optional[Any] = None,
+    sync_analysis_history: bool = True,
+) -> Any:
+    """
+    Execute Core 1.2 full-market screening and return a native DSA `ScreenResult`
+    so `StockScreeningPage` (apps/dsa-web) renders Core 1.2 directly inside the
+    native WebUI screening workflow, history, Why Selected / Why Now explanations,
+    and Watchlist promotion flow.
+    """
+    from src.services.screening.models import Pick, ScreenResult
+
+    raw = run_full_market_core12_screen(
+        min_amount_cny=min_amount_yi * 1e8,
+        max_workers=max_workers,
+        cache_dir=cache_dir,
+        end_date=end_date,
+        progress_callback=progress_callback,
+    )
+    breadth: MarketBreadth = raw["breadth"]  # type: ignore
+    indices: List[IndexSummary] = raw["indices"]  # type: ignore
+    funnel: Dict[str, Any] = raw["funnel"]  # type: ignore
+    passed: List[Core12Candidate] = raw["passed_candidates"]  # type: ignore
+    watch: List[Core12Candidate] = raw["watch_candidates"]  # type: ignore
+    trade_date = str(raw["trade_date"])
+
+    weekly_down = [idx.name for idx in indices if "下降" in str(idx.weekly_trend)]
+    headwind_note = _build_market_headwind_note(breadth, indices)
+    selected = passed[: max(1, int(max_output))]
+
+    # Also build & optionally persist DSA AnalysisHistory cards so HomePage stays synced
+    analysis_results = [
+        candidate_to_analysis_result(c, breadth, indices, trade_date, query_id=f"screen-{run_id}")
+        for c in selected
+    ]
+    if sync_analysis_history and analysis_results:
+        try:
+            save_core12_results_to_dsa_db(analysis_results, query_id=f"screen-{run_id}")
+        except Exception as exc:
+            logger.warning("Core 1.2 AnalysisHistory sync skipped: %s", exc)
+
+    picks: List[Pick] = []
+    for idx_pos, (cand, ares) in enumerate(zip(selected, analysis_results), start=1):
+        model_short = _model_short_code(cand.primary_model)
+        is_conflict = bool(weekly_down) and model_short in ("模型A", "模型B")
+        # Objective 0..100 factor scores aligned with strategies/core_1_2.yaml weights
+        mom_score = round(min(100.0, max(10.0, (cand.rs_rank or 50.0) * 0.75 + (15.0 if cand.rs_line_up else 0.0))), 1)
+        act_score = round(min(100.0, max(15.0, (cand.rvol20 or 0.8) * 42.0)), 1)
+        liq_score = round(min(100.0, max(20.0, min(cand.amount_million_cny / 100.0, 20.0) * 4.5 + 10.0)), 1)
+        stab_score = round(min(100.0, max(20.0, cand.detail_score * 16.0 + min(cand.conservative_rr, 4.0) * 5.0)), 1)
+
+        # Native screening score (0..100) for ranking display in StockScreeningPage
+        screen_score = round(
+            0.25 * mom_score + 0.20 * act_score + 0.25 * liq_score + 0.30 * stab_score,
+            1,
+        )
+        risk_flags = [
+            "心理准入未自评（仅研究候选/观望）",
+        ]
+        if is_conflict:
+            risk_flags.insert(0, f"大盘周线逆风（{'、'.join(weekly_down)}周线下降）")
+        risk_flags.extend(cand.counter_evidence[:2])
+
+        stage2_note = (
+            f"趋势模板(Q) {cand.stage2_checks_passed}/8"
+            + (" · VCP(Q)" if cand.vcp_observed else "")
+            if cand.stage2_checks_passed is not None
+            else "非A/B模型不套用趋势模板"
+        )
+        ranking_reason = (
+            f"【Core 1.2 {model_short}｜2+5细节 {cand.detail_score}/5｜扣费后R:R {cand.conservative_rr:.2f}:1】"
+            f"触发 {cand.entry_trigger:.2f} / 结构止损 {cand.structure_stop:.2f} (-{cand.stop_distance_pct:.1f}%) / "
+            f"第一目标 {cand.first_target:.2f}；{cand.model_reason}（{stage2_note}，Q/C不计入2+5分）"
+        )
+        risk_summary = "；".join(risk_flags)
+
+        macd_status = "bullish" if cand.macd_h > 0 else "bearish"
+        rsi_status = "overbought" if cand.rsi14 >= 70 else ("oversold" if cand.rsi14 <= 30 else "neutral")
+
+        picks.append(
+            Pick(
+                rank=idx_pos,
+                code=cand.code,
+                name=cand.name,
+                final_score=float(ares.sentiment_score),
+                screen_score=screen_score,
+                ranking_reason=ranking_reason,
+                risk_summary=risk_summary,
+                price=cand.close,
+                change_pct=cand.change_pct,
+                amount=round(cand.amount_million_cny * 1e6, 2),
+                turnover_rate=cand.turnover_pct,
+                volume_ratio=cand.rvol20,
+                change_60d=cand.ret_60d_pct,
+                signal_score=float(ares.sentiment_score),
+                ma_bullish=bool(cand.ma5 > cand.ma10 > cand.ma20),
+                price_above_ma20=bool(cand.close >= cand.ma20),
+                macd_status=macd_status,
+                rsi_status=rsi_status,
+                volume_ratio_20d=cand.rvol20,
+                daily_source=cand.data_source,
+                factor_scores={
+                    "momentum": mom_score,
+                    "activity": act_score,
+                    "liquidity": liq_score,
+                    "stability": stab_score,
+                },
+                risk_level="high" if is_conflict else "medium",
+                risk_flags=risk_flags,
+                llm_watch_items=[
+                    f"触发条件：{cand.entry_method}（参考触发 {cand.entry_trigger:.2f}，关键位 {cand.key_level_type} {cand.key_level_price:.2f}）",
+                    f"第一目标 {cand.first_target:.2f} / 第二目标 {cand.second_target:.2f}（扣费后 R:R {cand.conservative_rr:.2f}:1）",
+                ],
+                llm_invalidators=[cand.invalidation_condition],
+                post_analysis_status={"core12_rule_engine": "completed"},
+                post_analysis_summaries={
+                    "core12_rule_engine": (
+                        f"状态: 🟡观望(研究候选) | 单位风险1R={cand.unit_risk:.3f}元/股 | "
+                        f"0.25%风险公式(逆风建议减半0.125%) | {cand.bull_scenario}"
+                    )
+                },
+                dsa_context={
+                    "quote": {
+                        "price": cand.close,
+                        "change_pct": cand.change_pct,
+                        "amount": round(cand.amount_million_cny * 1e6, 2),
+                        "turnover_rate": cand.turnover_pct,
+                        "volume_ratio": cand.rvol20,
+                        "as_of": trade_date,
+                        "source": cand.data_source,
+                        "quality": "observed",
+                    },
+                    "core12": cand.to_dict(),
+                },
+                dsa_analysis_summary=ares.analysis_summary,
+                deep_analysis_status="completed",
+                deep_analysis_query_id=f"screen-{run_id}",
+                deep_analysis_summary=ares.analysis_summary,
+                deep_analysis_sentiment_score=ares.sentiment_score,
+                deep_analysis_operation_advice=ares.operation_advice,
+                deep_analysis_trend_prediction=ares.trend_prediction,
+                deep_analysis_risk_flags=risk_flags,
+            )
+        )
+
+    idx_summary_text = " | ".join(
+        f"{i.name} {i.close:.2f}({i.change_pct:+.2f}%, 周线:{i.weekly_trend})" for i in indices
+    )
+    market_view = (
+        f"【{trade_date} 已完成日/周线】{idx_summary_text}；全市场 涨{breadth.advancing}/跌{breadth.declining}（涨跌比 {breadth.adv_dec_ratio}）。"
+        + (f" 🚨大盘环境警报：{headwind_note}，全部候选严格标注为观望/研究候选。" if headwind_note else "")
+    )
+    board_eval = funnel.get("board_evaluated") or {}
+    board_pass = funnel.get("board_passed") or {}
+    selection_logic = (
+        f"Core 1.2 漏斗：{funnel['total_a_shares_snapshot']} → 非ST正常 {funnel['after_exclude_st_and_delist']} "
+        f"→ 成交额≥{min_amount_yi:.1f}亿 {funnel['after_liquidity_filter']} → 260日预热有效 {funnel['valid_260d_evaluated']} "
+        f"→ 匹配主模型 {funnel['matched_primary_model']} → 通过2+5硬闸门 {funnel['passed_2plus5_hard_gate']}（另观察 {len(watch)} 只）。"
+        f" 分板块通过：{json.dumps(board_pass, ensure_ascii=False)} / 评估池：{json.dumps(board_eval, ensure_ascii=False)}。"
+    )
+    portfolio_risk = (
+        "Core 1.2 风控红线：单笔风险 ≤0.25% 净值（大盘周线逆风期建议减半至 ≤0.125% 或空仓等待），"
+        "组合总开放风险 ≤0.75%，单日亏损达 1% 强制停手；未完成个人盘前心理自评前均为研究候选，不可直接实盘。"
+    )
+
+    degradation = []
+    if headwind_note:
+        degradation.append(f"大盘环境警报：{headwind_note}")
+    degradation.append("Core 1.2 未采集盘前心理自评，所有候选仅作研究观察")
+
+    return ScreenResult(
+        strategy="core_1_2",
+        market="cn",
+        strategy_version="1.2",
+        strategy_category="trend",
+        analysis_skills=["core_1_2"],
+        effective_factor_weights={"momentum": 0.25, "activity": 0.20, "liquidity": 0.25, "stability": 0.30},
+        snapshot_count=int(funnel["total_a_shares_snapshot"]),
+        after_filter_count=int(funnel["valid_260d_evaluated"]),
+        picks=picks,
+        run_id=run_id,
+        llm_ranked=False,
+        llm_market_view=market_view,
+        llm_selection_logic=selection_logic,
+        llm_portfolio_risk=portfolio_risk,
+        ranking_mode="core12_rule_engine",
+        degradation=degradation,
+        snapshot_source="sina_hs_a+tencent_qfq",
+        snapshot_meta={
+            "trade_date": trade_date,
+            "breadth": breadth.to_dict(),
+            "funnel": funnel,
+        },
+        post_analyzers=["core12_rule_engine"],
+        daily_enriched=True,
+        daily_enrich_count=int(funnel["valid_260d_evaluated"]),
+        risk_enabled=True,
+        portfolio_diversity_enabled=True,
+        portfolio_concentration_notes=[portfolio_risk],
+    )

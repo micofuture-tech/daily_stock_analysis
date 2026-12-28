@@ -918,16 +918,22 @@ def evaluate_stock_core12(
     vol_expand = (rvol20 is not None) and (rvol20 >= 1.25)
 
     # Pullback volume contraction (prior 3-5 bars shrunk vs 20d avg)
+    is_wide_board = limit_pct >= 20.0  # 创业板(20%) / 科创板(20%) / 北交所(30%)
+    ma_tol = 0.035 if is_wide_board else 0.025
+    ma10_tol = 0.028 if is_wide_board else 0.020
+    max_pb_depth = 0.20 if is_wide_board else 0.14
+    max_breakout_ext = 0.085 if is_wide_board else 0.055
+
     pb_vol_ratio = float(work["volume"].iloc[-5:-1].mean()) / max(float(prior20["volume"].mean()), 1.0)
-    near_ma20 = abs(low - ma20) / ma20 <= 0.025 or (low <= ma20 <= close)
-    near_ma50 = abs(low - ma50) / ma50 <= 0.025 or (low <= ma50 <= close)
-    near_ma10 = abs(low - ma10) / ma10 <= 0.020 or (low <= ma10 <= close)
-    # Check if stock had a recent pullback from 20-day high (between 3% and 14% off hi20)
+    near_ma20 = abs(low - ma20) / ma20 <= ma_tol or (low <= ma20 <= close)
+    near_ma50 = abs(low - ma50) / ma50 <= ma_tol or (low <= ma50 <= close)
+    near_ma10 = abs(low - ma10) / ma10 <= ma10_tol or (low <= ma10 <= close)
+    # Check if stock had a recent pullback from 20-day high
     pullback_depth = (hi20 - low) / max(hi20, 0.01)
     is_orderly_pullback = (
         weekly_trend == "上升"
         and close > ma50
-        and 0.03 <= pullback_depth <= 0.14
+        and 0.03 <= pullback_depth <= max_pb_depth
         and pb_vol_ratio <= 0.95
         and (near_ma10 or near_ma20 or near_ma50)
         and curr_bull
@@ -953,7 +959,7 @@ def evaluate_stock_core12(
     if (is_breakout_20 or is_breakout_60) and weekly_trend == "上升" and close > ma50:
         pivot = hi60 if is_breakout_60 else hi20
         ext_from_pivot = (close - pivot) / max(pivot, 0.01)
-        if ext_from_pivot <= 0.055:  # Not overextended chasing
+        if ext_from_pivot <= max_breakout_ext:  # Not overextended chasing
             primary_model = "模型A：趋势突破"
             key_level_price = _round2(pivot)
             key_level_type = "60日基底枢轴/前高" if is_breakout_60 else "20日整理枢轴/前高"
@@ -1025,7 +1031,7 @@ def evaluate_stock_core12(
     # Candidate C: Bottom Reversal (strict confirmation required!)
     elif (
         weekly_trend in ("下降", "转换待确认")
-        and close <= low_52w * 1.25
+        and close <= low_52w * (1.35 if is_wide_board else 1.25)
         and close > ma20
         and close > hi20
         and vol_expand
@@ -1208,6 +1214,17 @@ def evaluate_stock_core12(
 
 
 
+def _classify_board_label(code: str) -> str:
+    c = str(code or "").strip()
+    if c.startswith(("300", "301")):
+        return "创业板"
+    if c.startswith(("688", "689")):
+        return "科创板"
+    if c.startswith(("8", "4", "92")):
+        return "北交所"
+    return "沪深主板"
+
+
 def run_full_market_core12_screen(
     min_amount_cny: float = 1e8,
     exclude_bj: bool = False,
@@ -1217,6 +1234,7 @@ def run_full_market_core12_screen(
     start_date: str = "20250601",
     end_date: Optional[str] = None,
     include_intraday: bool = False,
+    progress_callback: Optional[Any] = None,
 ) -> Dict[str, object]:
     """
     Execute a full-market A-share screening pipeline strictly under Core 1.2:
@@ -1226,6 +1244,13 @@ def run_full_market_core12_screen(
       4. Compute true cross-sectional RS percentile rank across all valid histories
       5. Evaluate every stock through CR-02..CR-06 (unique model + strict 2+5 + R:R >= 1.5)
     """
+    def _emit(pct: int, msg: str) -> None:
+        if callable(progress_callback):
+            try:
+                progress_callback(pct, msg)
+            except Exception:
+                pass
+
     t_start = time.monotonic()
     cutoff_iso = _resolve_completed_cutoff_ymd(end_date=end_date, include_intraday=include_intraday)
     cutoff_ymd = cutoff_iso.replace("-", "")
@@ -1234,9 +1259,11 @@ def run_full_market_core12_screen(
         cache_root.mkdir(parents=True, exist_ok=True)
 
     # 1. Full market snapshot & breadth
+    _emit(8, "正在拉取全市场 A 股快照并计算广度（CR-02）")
     snap_df, breadth = fetch_full_a_share_snapshot()
 
     # 2. Benchmark indices (completed bars <= cutoff_iso)
+    _emit(18, "正在验收四大基准指数周线与日线结构（CR-03）")
     bench_specs = [
         ("sh000001", "上证指数"),
         ("sz399001", "深证成指"),
@@ -1285,6 +1312,7 @@ def run_full_market_core12_screen(
         liquid_df = liquid_df.head(max_stocks)
 
     # 4. Concurrent 260+ bar qfq daily K-line fetch with disk cache
+    _emit(30, f"正在加载 {len(liquid_df)} 只高流动性标的的 260 日前复权 K 线")
     records = liquid_df[["code", "symbol", "name", "amount", "turnoverratio"]].to_dict("records")
 
     def _load_or_fetch(rec: Dict[str, object]) -> Tuple[Dict[str, object], Optional[pd.DataFrame], str]:
@@ -1329,6 +1357,7 @@ def run_full_market_core12_screen(
             fetched_items.append((rec_copy, df_hist, src))
 
     # 5. True cross-sectional RS score & percentile rank (0..99)
+    _emit(68, f"正在计算 {len(fetched_items)} 只标的截面 RS 排名并执行 Core 1.2 2+5 闸门")
     rs_raw_scores: Dict[str, float] = {}
     for rec, df_hist, _ in fetched_items:
         code = str(rec["code"])
@@ -1347,9 +1376,13 @@ def run_full_market_core12_screen(
     passed_candidates: List[Core12Candidate] = []
     watch_candidates: List[Core12Candidate] = []
     model_counts: Dict[str, int] = {}
+    board_eval_counts: Dict[str, int] = {}
+    board_passed_counts: Dict[str, int] = {}
 
     for rec, df_hist, src in fetched_items:
         code = str(rec["code"])
+        b_label = _classify_board_label(code)
+        board_eval_counts[b_label] = board_eval_counts.get(b_label, 0) + 1
         cand = evaluate_stock_core12(
             code=code,
             symbol=str(rec["symbol"]),
@@ -1366,6 +1399,7 @@ def run_full_market_core12_screen(
         model_counts[cand.primary_model] = model_counts.get(cand.primary_model, 0) + 1
         if cand.passed_2plus5:
             passed_candidates.append(cand)
+            board_passed_counts[b_label] = board_passed_counts.get(b_label, 0) + 1
         else:
             watch_candidates.append(cand)
 
@@ -1392,11 +1426,14 @@ def run_full_market_core12_screen(
         "passed_2plus5_hard_gate": int(len(passed_candidates)),
         "watch_only_unconfirmed_or_rr_low": int(len(watch_candidates)),
         "model_distribution": model_counts,
+        "board_evaluated": board_eval_counts,
+        "board_passed": board_passed_counts,
         "is_intraday_snapshot": is_intraday_snapshot,
         "weekly_down_indices": weekly_down_indices,
         "elapsed_seconds": round(time.monotonic() - t_start, 1),
     }
 
+    _emit(86, f"Core 1.2 评估完成：通过 2+5 硬闸门 {len(passed_candidates)} 只（观察 {len(watch_candidates)} 只）")
     return {
         "rule_version": "Core 1.2 (2026-12-10)",
         "base_framework": "daily_stock_analysis",

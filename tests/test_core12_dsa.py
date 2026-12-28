@@ -163,3 +163,64 @@ def test_core12_cli_flags_parse():
     assert args.core12_min_amount == 1.5
     assert args.core12_top_n == 20
     assert args.no_notify is True
+
+
+def test_core12_native_screen_result_adapter(monkeypatch):
+    from src.services.screening import core12_dashboard
+    from src.services.screening.pipeline import screen
+
+    df = _make_breakout_df(n=280, breakout_close=20.38)
+    cand = evaluate_stock_core12(
+        code="300073",
+        symbol="sz300073",
+        name="创业板测试股",
+        df=df,
+        bench_df=None,
+        rs_rank=88.5,
+        amount_cny=3.5e8,
+        turnover_pct=2.8,
+        data_source="unit_test",
+    )
+    assert cand is not None and cand.passed_2plus5
+    breadth, indices = _sample_breadth_and_indices(weekly_down=True)
+
+    monkeypatch.setattr(
+        core12_dashboard,
+        "run_full_market_core12_screen",
+        lambda **kwargs: {
+            "rule_version": "Core 1.2 (2026-12-10)",
+            "trade_date": "2026-12-25",
+            "breadth": breadth,
+            "indices": indices,
+            "funnel": {
+                "total_a_shares_snapshot": 5583,
+                "active_trading": 5576,
+                "after_exclude_st_and_delist": 5382,
+                "after_liquidity_filter": 2659,
+                "min_amount_million_cny": 100.0,
+                "history_fetch_failed": 0,
+                "insufficient_260d_warmup_excluded": 0,
+                "valid_260d_evaluated": 2153,
+                "matched_primary_model": 1,
+                "passed_2plus5_hard_gate": 1,
+                "watch_only_unconfirmed_or_rr_low": 0,
+                "model_distribution": {cand.primary_model: 1},
+                "board_evaluated": {"创业板": 670},
+                "board_passed": {"创业板": 1},
+                "is_intraday_snapshot": False,
+            },
+            "passed_candidates": [cand],
+            "watch_candidates": [],
+        },
+    )
+    monkeypatch.setattr(core12_dashboard, "save_core12_results_to_dsa_db", lambda *a, **k: 0)
+
+    res = screen("core_1_2", market="cn", max_output=10, use_llm=False)
+    assert res.strategy == "core_1_2"
+    assert res.ranking_mode == "core12_rule_engine"
+    assert len(res.picks) == 1
+    p = res.picks[0]
+    assert p.code == "300073"
+    assert p.risk_level == "high"
+    assert p.dsa_context["quote"]["quality"] == "observed"
+    assert "Core 1.2" in p.ranking_reason
